@@ -16,6 +16,6 @@ Run `npm run build` for the frontend and `cargo build --manifest-path src-tauri/
 
 ## Implementation status
 
-Real PDF loading, rendering, saving, page rotation/reordering/extraction/deletion/combine, annotation overlays, deterministic structured extraction, Excel export, local recovery snapshots, and Windows printing are connected. See `MECHANICS.md` for observed original-program behavior and evidence ids.
+Real PDF loading, rendering, saving, PDF outline bookmarks, page rotation/reordering/extraction/deletion/insertion/combine, annotation overlays, embedded-file listing and extraction, deterministic structured extraction, Excel export, local recovery snapshots, and Windows printing are connected. See `MECHANICS.md` for observed original-program behavior and evidence ids.
 
-Direct glyph editing, interactive AcroForm/XFA authoring, standards-validated digital signatures, PDF/A conformance, OCR without installed language data, cloud AI, and exact pixel-level Nitro parity are not claimed as complete. The interface shows explicit limitations for unfinished workflows.
+Direct glyph editing, interactive AcroForm/XFA authoring, standards-validated digital signatures, PDF/A conformance, cloud AI, and exact pixel-level Nitro parity are not claimed as complete. Make Searchable uses an installed Tesseract executable and language data; it creates a searchable copy by rasterizing page visuals. The interface shows explicit limitations for unfinished workflows.

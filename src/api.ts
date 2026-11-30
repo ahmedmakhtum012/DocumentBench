@@ -3,8 +3,9 @@ import { open as nativeOpen, save as nativeSave } from '@tauri-apps/plugin-dialo
 import { makeSamplePdf } from './samplePdf';
 
 export type Annotation = { id: string; page: number; kind: 'note'|'highlight'|'underline'|'strikeout'|'rectangle'|'text'|'signature'|'redaction'|'stamp'; x: number; y: number; width: number; height: number; text: string; color: string; applied?: boolean; stamp?: string; };
+export type AttachmentInfo = { id: string; name: string; size: number };
 export type FormField = { id: string; page: number; name: string; kind: 'text'|'checkbox'|'signature'; x: number; y: number; width: number; height: number; value: string; required: boolean; };
-export type DocState = { id: string; name: string; path: string | null; data: string | null; pageCount: number; page: number; zoom: number; fit: 'custom'|'page'|'width'; rotation: number; annotations: Annotation[]; fields: FormField[]; dirty: boolean; text: string; isXfa: boolean; encrypted: boolean; pageSizes: {width:number;height:number}[]; bookmarks: {label:string;page:number}[]; fileSize: number; };
+export type DocState = { id: string; name: string; path: string | null; data: string | null; pageCount: number; page: number; zoom: number; fit: 'custom'|'page'|'width'; rotation: number; annotations: Annotation[]; fields: FormField[]; dirty: boolean; text: string; isXfa: boolean; encrypted: boolean; pageSizes: {width:number;height:number}[]; bookmarks: {label:string;page:number}[]; bookmarksEdited: boolean; fileSize: number; };
 export type PrintOptions = { printer: string; range: 'all'|'current'|'custom'|'odd'|'even'; customRange: string; orientation: 'auto'|'portrait'|'landscape'; scaling: 'fit'|'actual'|'custom'|'shrink'; scale: number; rows: number; columns: number; order: 'horizontal'|'vertical'; booklet: boolean; bookletBinding: 'left'|'right'; grayscale: boolean; content: 'all'|'document'|'markups'|'forms'; copies: number; collate: boolean; currentPage: number; };
 export type HistoryEntry = { doc: DocState; label: string; time: number; };
 export type ExtractionRow = { cells: string[] };
@@ -20,7 +21,7 @@ const sampleText = `PROJECT BRIEF\nWorkspace transformation\n\nA practical plan 
 export function makeSample(): DocState {
   return { id:'welcome', name:'Project brief.pdf', path:null, data:null, pageCount:4, page:1, zoom:100, fit:'custom', rotation:0, dirty:false, text:sampleText, isXfa:false, encrypted:false, fileSize:284672,
     pageSizes:Array.from({length:4},()=>({width:612,height:792})),
-    bookmarks:[{label:'Executive summary',page:1},{label:'Key objectives',page:2},{label:'Implementation plan',page:3},{label:'Success measures',page:4}],
+    bookmarks:[{label:'Executive summary',page:1},{label:'Key objectives',page:2},{label:'Implementation plan',page:3},{label:'Success measures',page:4}],bookmarksEdited:true,
     annotations:[{id:'welcome-note',page:1,kind:'note',x:.76,y:.67,width:.055,height:.055,text:'Review the rollout dates with the project team.',color:'#f4bf4f'}],
     fields:[{id:'welcome-field',page:4,name:'Approved by',kind:'text',x:.13,y:.67,width:.40,height:.035,value:'',required:false}],
   };
@@ -38,16 +39,16 @@ export async function openPdf(): Promise<DocState|null> {
     const path = await nativeOpen({multiple:false,filters:[{name:'PDF documents',extensions:['pdf']}]});
     if (!path) return null;
     const d = await invoke<any>('open_document',{path});
-    return {...d,data:null,page:1,zoom:100,fit:'custom',rotation:0,annotations:[],fields:[],dirty:false,text:d.text || ''};
+    return {...d,data:null,page:1,zoom:100,fit:'custom',rotation:0,annotations:[],fields:[],dirty:false,text:d.text || '',bookmarksEdited:false};
   }
   const input = document.createElement('input'); input.type='file'; input.accept='.pdf,application/pdf';
-  return new Promise(resolve=>{ input.onchange=async()=>{ const f=input.files?.[0]; if(!f){resolve(null);return;} const data=bytesToBase64(new Uint8Array(await f.arrayBuffer())); resolve({id:uid(),name:f.name,path:null,data,pageCount:1,page:1,zoom:100,fit:'custom',rotation:0,annotations:[],fields:[],dirty:false,text:'',isXfa:false,encrypted:false,fileSize:f.size,pageSizes:[],bookmarks:[]}); }; input.oncancel=()=>resolve(null); input.click(); });
+  return new Promise(resolve=>{ input.onchange=async()=>{ const f=input.files?.[0]; if(!f){resolve(null);return;} const data=bytesToBase64(new Uint8Array(await f.arrayBuffer())); resolve({id:uid(),name:f.name,path:null,data,pageCount:1,page:1,zoom:100,fit:'custom',rotation:0,annotations:[],fields:[],dirty:false,text:'',isXfa:false,encrypted:false,fileSize:f.size,pageSizes:[],bookmarks:[],bookmarksEdited:false}); }; input.oncancel=()=>resolve(null); input.click(); });
 }
 
 export async function openPath(path:string): Promise<DocState|null> {
   if (!isNative) return null;
   const d=await invoke<any>('open_document',{path});
-  return {...d,data:null,page:1,zoom:100,fit:'custom',rotation:0,annotations:[],fields:[],dirty:false,text:d.text || ''};
+  return {...d,data:null,page:1,zoom:100,fit:'custom',rotation:0,annotations:[],fields:[],dirty:false,text:d.text || '',bookmarksEdited:false};
 }
 
 export async function saveDocument(doc:DocState, asNew=false): Promise<DocState> {
@@ -56,8 +57,8 @@ export async function saveDocument(doc:DocState, asNew=false): Promise<DocState>
     if(!working.path&&!working.data){working={...working,data:bytesToBase64(makeSamplePdf(working))};}
     let path=working.path;
     if(!path||asNew){ path=await nativeSave({defaultPath:working.name,filters:[{name:'PDF document',extensions:['pdf']}]}); if(!path) return doc; }
-    const result=await invoke<any>('save_document',{path,request:{id:working.id,sourcePath:working.data?null:working.path,data:working.data,annotations:working.annotations,fields:working.fields,rotation:working.rotation}});
-    return {...working,path:result.path,name:result.name,fileSize:result.size,data:result.data,annotations:[],fields:[],dirty:false};
+    const result=await invoke<any>('save_document',{path,request:saveRequest(working)});
+    return {...working,path:result.path,name:result.name,fileSize:result.size,data:result.data,annotations:[],fields:[],bookmarksEdited:false,dirty:false};
   }
   let bytes:Uint8Array;
   if(doc.data){ bytes=base64ToBytes(doc.data); }
@@ -70,6 +71,7 @@ export async function chooseSave(defaultPath:string,kind='Excel workbook'):Promi
   if(isNative) return nativeSave({defaultPath,filters:[{name:kind,extensions:['xlsx','csv','txt','pdf','docx','pptx','png']} ]});
   return defaultPath;
 }
+export async function chooseSaveAny(defaultPath:string):Promise<string|null>{return isNative?nativeSave({defaultPath}):defaultPath;}
 
 export async function exportFile(path:string,content:string,format='csv'):Promise<string>{
   if(isNative) return invoke('export_content',{path,content,format});
@@ -86,9 +88,10 @@ export async function getPrinters():Promise<string[]>{ if(isNative) return invok
 export async function renderPage(sourcePath:string|null,data:string|null,page:number,width:number,grayscale=false):Promise<string>{return invoke('render_page',{sourcePath,data,page,width,grayscale});}
 export async function pageOperation(doc:DocState,operation:string,extra:Record<string,unknown>={}):Promise<string>{return invoke('page_operation',{request:saveRequest(doc),operation,...extra});}
 export async function combineDocuments(paths:string[]):Promise<string>{return invoke('combine_documents',{paths});}
+export async function insertPages(doc:DocState,paths:string[],afterPage:number):Promise<{data:string;insertedPages:number}>{return invoke('insert_pages',{request:saveRequest(doc),paths,afterPage});}
 export async function choosePdfs(multiple=true):Promise<string[]>{if(!isNative)return [];const result=await nativeOpen({multiple,filters:[{name:'PDF documents',extensions:['pdf']}]});return !result?[]:Array.isArray(result)?result:[result];}
-export function saveRequest(doc:DocState){const data=doc.path||doc.data?doc.data:bytesToBase64(makeSamplePdf(doc));const sourcePath=data?null:doc.path;return{id:doc.id,sourcePath,data,annotations:doc.annotations,fields:doc.fields,rotation:doc.rotation};}
+export function saveRequest(doc:DocState){const data=doc.path||doc.data?doc.data:bytesToBase64(makeSamplePdf(doc));const sourcePath=data?null:doc.path;return{id:doc.id,sourcePath,data,annotations:doc.annotations,fields:doc.fields,rotation:doc.rotation,bookmarks:doc.bookmarksEdited?doc.bookmarks:null};}
 export async function autosave(doc:DocState){if(isNative)return invoke('autosave_document',{request:saveRequest(doc)});}
-export async function createBlank():Promise<DocState>{const base=makeSample();const doc={...base,id:uid(),name:'Untitled.pdf',pageCount:1,text:'',annotations:[],fields:[],bookmarks:[],fileSize:0,pageSizes:[{width:612,height:792}]};return{...doc,data:bytesToBase64(makeSamplePdf(doc))};}
+export async function createBlank():Promise<DocState>{const base=makeSample();const doc={...base,id:uid(),name:'Untitled.pdf',pageCount:1,text:'',annotations:[],fields:[],bookmarks:[],bookmarksEdited:false,fileSize:0,pageSizes:[{width:612,height:792}]};return{...doc,data:bytesToBase64(makeSamplePdf(doc))};}
 export async function pdfCommand<T=any>(command:string,args:any):Promise<T>{ return invoke(command,args); }
 export { isNative, bytesToBase64, base64ToBytes };

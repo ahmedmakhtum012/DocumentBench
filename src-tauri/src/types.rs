@@ -23,6 +23,7 @@ pub struct FormField {
 pub struct SaveRequest {
     pub id: String, pub source_path: Option<String>, pub data: Option<String>,
     pub annotations: Vec<Annotation>, pub fields: Vec<FormField>, pub rotation: i32,
+    #[serde(default)] pub bookmarks: Option<Vec<Bookmark>>,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all="camelCase")]
@@ -48,5 +49,14 @@ pub struct DocumentInfo {
 pub struct PageSize { pub width:f64, pub height:f64 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Bookmark { pub label:String, pub page:u32 }
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all="camelCase")]
+pub struct AttachmentInfo { pub id:String, pub name:String, pub size:u64 }
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all="camelCase")]
+pub struct InsertPagesResult { pub data:String, pub inserted_pages:u32 }
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all="camelCase")]
+pub struct OcrResult { pub data:String, pub message:String }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SaveResult { pub path:String, pub name:String, pub size:u64, pub data:String }

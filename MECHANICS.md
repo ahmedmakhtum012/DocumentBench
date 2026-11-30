@@ -13,6 +13,7 @@ This is an independent implementation. It does not copy Nitro source code, brand
 
 - [OBSERVED] Zoom menu values: 25, 50, 75, 100, 125, 150, 200, 400, 800, 1600 percent. Stored command names are `sAVToolZoomMenu_25` through `_1600` (`ev_7a6befdc2221ba8ca92d3a6e2f053214323be5c43435dc6f7741a356aa0d5527`).
 - [OBSERVED] Hand, edit, type text, fit page, actual size, fit width, zoom in, and zoom out are separate commands. The shortcut registration table at `0x140452ff0` uses Ctrl+H for hand, Ctrl+E for edit, Ctrl+T for type text, Ctrl+0/1/2 for fit page/actual size/fit width, Ctrl+J/K for zoom out/in. It also registers Ctrl+P, Ctrl+S, Ctrl+N, Ctrl+O, Ctrl+W, Ctrl+Z, Ctrl+Y, Ctrl+D and Ctrl+F (`ev_d2a917e777ed61e06e47763e2e635d9a2d4641ee4e394f2efd71ef247c90b484`). Ctrl is a derived reading of the registration's modifier argument.
+- [OBSERVED] Ghidra 12.1.4 decompilation of `0x140452ff0` also shows `new_bookmark` registered to Ctrl+B and `create_portfolio` registered to Ctrl+L (NitroPDF.exe SHA-256 `a6c2760e1f966f08a2630fb4fa8c7084b03f1163629937a84d2ae9792ed0ac4e`).
 - [OBSERVED] Snapshot's quick popup has Hand, separators, Zoom In, Zoom Out, Next Page, Previous Page, Add Note, Add Bookmark, and Document Properties (`0x1404d3f00`, `ev_527248a83fceaebbe394362b24065faa9ad3a0bb327433e98bfc41a495607dfb`).
 
 ## Recovery
@@ -53,6 +54,12 @@ This is an independent implementation. It does not copy Nitro source code, brand
 6. Smart extraction: select Table/Form Extract -> choose pages -> review structured preview -> export Excel-compatible file -> original PDF remains unchanged.
 7. Compare: choose second PDF -> side-by-side pages with independent file names -> sync scroll locks both views -> page/text differences highlighted -> close compare restores one-page view.
 
+- [IMPLEMENTATION] Insert Pages imports selected PDFs after the current page, retains the source document's catalog and outline, and shifts the pending comments, fields, and bookmark page numbers. Pages inherit resources and page boxes from their source page tree before import.
+- [IMPLEMENTATION] Extract and Delete keep the source catalog, attachments, and document metadata; page boxes and resources inherited from page-tree nodes are copied onto retained pages. Supported bookmark destinations are filtered and renumbered as flat outline entries, so nested outline structure is flattened by these operations.
+- [IMPLEMENTATION] The Attachments sidebar reads file specifications from the PDF catalog's `/Names` → `/EmbeddedFiles` name tree and saves the decoded embedded stream through the native save dialog. Associated-file `/AF` entries outside that name tree are not enumerated.
+- [IMPLEMENTATION] Existing PDF outlines are loaded into the Bookmarks sidebar. Unrelated saves preserve the original outline tree; adding, renaming, or removing a bookmark writes the visible flat list back as PDF outline entries. Editing bookmarks therefore flattens nesting, and named destinations are not shown; direct page destinations are supported.
+- [IMPLEMENTATION] Make Searchable uses an installed Tesseract executable and selected language data. Each page is rendered to an image, OCRed to a searchable PDF page, and assembled into a copy while preserving document metadata, attachments, and page destinations. Page visuals are rasterized; this workflow is intended for scanned documents, not retaining vector content.
+
 ## Redaction safety limitation
 
 - [IMPLEMENTATION] Applying any redaction mark currently removes all text-showing and image operators on that marked page, not only content inside the mark's rectangle. The confirmation dialog states this explicitly and instructs the person to use a copy and inspect every output page. Coordinate-precise redaction remains unverified and is not claimed.
@@ -62,7 +69,7 @@ This is an independent implementation. It does not copy Nitro source code, brand
 - Exact Nitro v26 pixel metrics, theme colors, icon shapes, all menu accelerators, and license/trial gating.
 - Fidelity of arbitrary direct glyph editing, RTL font shaping, XFA execution and JavaScript calculation parity.
 - PDF/A-1b/A-3 validation, long-term cryptographic signature validation, and conformance beyond what the local PDF engine provides.
-- Driver-specific duplex and booklet hardware settings; OCR language availability depends on installed data.
+- Driver-specific duplex and booklet hardware settings; OCR language availability depends on installed Tesseract language data.
 - Cloud assistant behavior and remote AI output. Local smart tools are deterministic and clearly labelled.
 
 Original-program behavior above is static/decompiled except for the explicitly identified splash/login capture. No exact full-workspace runtime parity is claimed.

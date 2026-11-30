@@ -1,11 +1,12 @@
-use crate::types::{Annotation,FormField,PrintOptions,SaveRequest};
+use crate::types::{Annotation,AttachmentInfo,Bookmark,FormField,PrintOptions,SaveRequest};
 use base64::{engine::general_purpose::STANDARD as B64,Engine as _};
 use lopdf::{dictionary,Document,Object,Stream};
-use std::{collections::BTreeMap,fs,path::{Path,PathBuf}};
+use std::{collections::{BTreeMap,HashMap,HashSet},fs,path::{Path,PathBuf},process::Command};
 
 pub fn page_size(doc:&Document,id:lopdf::ObjectId)->(f32,f32){
-    let Ok(page)=doc.get_object(id).and_then(Object::as_dict)else{return(612.,792.)};
-    let Ok(media)=page.get(b"MediaBox").and_then(Object::as_array)else{return(612.,792.)};
+    let Ok(_)=doc.get_object(id).and_then(Object::as_dict)else{return(612.,792.)};
+    let media=inherited_page_value(doc,id,b"CropBox").or_else(||inherited_page_value(doc,id,b"MediaBox"));
+    let Some(media)=media.as_ref().and_then(|m|resolve(doc,m)).and_then(|m|m.as_array().ok())else{return(612.,792.)};
     let number=|index:usize,fallback:f32|match media.get(index){Some(Object::Integer(n))=>*n as f32,Some(Object::Real(n))=>*n,_=>fallback};
     (number(2,612.)-number(0,0.),number(3,792.)-number(1,0.))
 }
@@ -15,6 +16,93 @@ pub fn bytes_for(req:&SaveRequest)->Result<Vec<u8>,String>{
     Err("Open a PDF before saving this operation.".into())
 }
 pub fn load_for(req:&SaveRequest)->Result<Document,String>{Document::load_mem(&bytes_for(req)?).map_err(|e|format!("PDF parsing failed: {e}"))}
+fn resolve<'a>(doc:&'a Document,object:&'a Object)->Option<&'a Object>{match object{Object::Reference(id)=>doc.get_object(*id).ok(),_=>Some(object)}}
+fn pdf_text_string(object:&Object)->Option<String>{
+    let bytes=object.as_str().ok()?;
+    if bytes.starts_with(&[0xfe,0xff]){Some(String::from_utf16_lossy(&bytes[2..].chunks_exact(2).map(|b|u16::from_be_bytes([b[0],b[1]])).collect::<Vec<_>>()))}
+    else if bytes.starts_with(&[0xff,0xfe]){Some(String::from_utf16_lossy(&bytes[2..].chunks_exact(2).map(|b|u16::from_le_bytes([b[0],b[1]])).collect::<Vec<_>>()))}
+    else{Some(String::from_utf8_lossy(bytes).into_owned())}
+}
+fn outline_page(doc:&Document,outline:&lopdf::Dictionary,pages:&HashMap<lopdf::ObjectId,u32>)->Option<u32>{
+    let destination=outline.get(b"Dest").ok().or_else(||{
+        let action=outline.get(b"A").ok()?;
+        resolve(doc,action)?.as_dict().ok()?.get(b"D").ok()
+    })?;
+    let target=resolve(doc,destination)?.as_array().ok()?.first()?;
+    match target{Object::Reference(id)=>pages.get(id).copied(),Object::Integer(page)=>page.checked_add(1).and_then(|n|u32::try_from(n).ok()),_=>None}
+}
+fn collect_outlines(doc:&Document,first:&Object,pages:&HashMap<lopdf::ObjectId,u32>,seen:&mut HashSet<lopdf::ObjectId>,out:&mut Vec<Bookmark>,depth:u8){
+    if depth>32{return;}
+    let mut current=Some(first.clone());
+    while let Some(node)=current{
+        if let Object::Reference(id)=&node{if !seen.insert(*id){break;}}
+        let Some(Object::Dictionary(item))=resolve(doc,&node)else{break;};
+        if let (Some(title),Some(page))=(item.get(b"Title").ok().and_then(pdf_text_string),outline_page(doc,item,pages)){out.push(Bookmark{label:title,page});}
+        if let Ok(child)=item.get(b"First"){collect_outlines(doc,child,pages,seen,out,depth+1);}
+        current=item.get(b"Next").ok().cloned();
+    }
+}
+pub fn read_bookmarks(doc:&Document)->Vec<Bookmark>{
+    let Ok(catalog)=doc.catalog()else{return Vec::new();};
+    let Some(root)=catalog.get(b"Outlines").ok()else{return Vec::new();};
+    let Some(Object::Dictionary(outlines))=resolve(doc,root)else{return Vec::new();};
+    let Some(first)=outlines.get(b"First").ok()else{return Vec::new();};
+    let pages:HashMap<_,_>=doc.get_pages().into_iter().map(|(number,id)|(id,number)).collect();
+    let mut items=Vec::new();collect_outlines(doc,first,&pages,&mut HashSet::new(),&mut items,0);items
+}
+fn write_bookmarks(doc:&mut Document,bookmarks:&[Bookmark])->Result<(),String>{
+    let pages=doc.get_pages();let selected:Vec<_>=bookmarks.iter().filter_map(|b|pages.get(&b.page).map(|page|(b,*page))).collect();
+    if selected.is_empty(){doc.catalog_mut().map_err(|e|e.to_string())?.remove(b"Outlines");return Ok(());}
+    let root=doc.new_object_id();let ids:Vec<_>=(0..selected.len()).map(|_|doc.new_object_id()).collect();
+    for (index,(bookmark,page)) in selected.iter().enumerate(){
+        let mut title=vec![0xfe,0xff];for unit in bookmark.label.encode_utf16(){title.extend_from_slice(&unit.to_be_bytes());}
+        let mut item=lopdf::dictionary!{"Title"=>Object::string_literal(title),"Parent"=>Object::Reference(root),"Dest"=>vec![Object::Reference(*page),Object::Name(b"Fit".to_vec())]};
+        if index>0{item.set("Prev",ids[index-1]);}if index+1<ids.len(){item.set("Next",ids[index+1]);}
+        doc.objects.insert(ids[index],Object::Dictionary(item));
+    }
+    let tree=lopdf::dictionary!{"Type"=>"Outlines","First"=>ids[0],"Last"=>ids[ids.len()-1],"Count"=>ids.len()as i64};
+    doc.objects.insert(root,Object::Dictionary(tree));doc.catalog_mut().map_err(|e|e.to_string())?.set("Outlines",root);Ok(())
+}
+fn attachment_name(object:&Object)->Option<String>{
+    let bytes=object.as_str().ok()?;
+    if bytes.starts_with(&[0xfe,0xff]){Some(String::from_utf16_lossy(&bytes[2..].chunks_exact(2).map(|b|u16::from_be_bytes([b[0],b[1]])).collect::<Vec<_>>()))}
+    else{Some(String::from_utf8_lossy(bytes).into_owned())}
+}
+fn collect_attachments(doc:&Document,node:&Object,seen:&mut HashSet<(u32,u16)>,out:&mut Vec<AttachmentInfo>,depth:u8){
+    if depth>64{return;}
+    if let Object::Reference(id)=node{if !seen.insert(*id){return;}}
+    let Some(Object::Dictionary(tree))=resolve(doc,node)else{return;};
+    if let Ok(kids)=tree.get(b"Kids").and_then(Object::as_array){for kid in kids{collect_attachments(doc,kid,seen,out,depth+1);}}
+    if let Ok(names)=tree.get(b"Names").and_then(Object::as_array){
+        for pair in names.chunks_exact(2){
+            let Some(Object::Dictionary(spec))=resolve(doc,&pair[1])else{continue;};
+            let Some(name_object)=spec.get(b"UF").or_else(|_|spec.get(b"F")).ok()else{continue;};
+            let Some(name)=attachment_name(name_object)else{continue;};
+            let Ok(ef_object)=spec.get(b"EF")else{continue;};
+            let Some(Object::Dictionary(ef))=resolve(doc,ef_object)else{continue;};
+            let Ok(embedded)=ef.get(b"UF").or_else(|_|ef.get(b"F"))else{continue;};
+            let Object::Reference((number,generation))=embedded else{continue;};
+            let Some(Object::Stream(stream))=resolve(doc,embedded)else{continue;};
+            let size=stream.dict.get(b"Params").and_then(Object::as_dict).ok().and_then(|p|p.get(b"Size").ok()).and_then(|v|v.as_i64().ok()).map(|v|v.max(0) as u64).unwrap_or(stream.content.len() as u64);
+            out.push(AttachmentInfo{id:format!("{number}:{generation}"),name,size});
+        }
+    }
+}
+pub fn list_attachments(req:&SaveRequest)->Result<Vec<AttachmentInfo>,String>{
+    let doc=load_for(req)?;let catalog=doc.catalog().map_err(|e|e.to_string())?;
+    let mut attachments=Vec::new();let mut seen=HashSet::new();
+    if let Some(names)=catalog.get(b"Names").ok().and_then(|o|resolve(&doc,o)).and_then(|o|o.as_dict().ok()).and_then(|d|d.get(b"EmbeddedFiles").ok()){
+        collect_attachments(&doc,names,&mut seen,&mut attachments,0);
+    }
+    Ok(attachments)
+}
+pub fn extract_attachment(req:&SaveRequest,id:&str,path:&str)->Result<String,String>{
+    let (number,generation)=id.split_once(':').ok_or("Invalid attachment reference.")?;
+    let object_id=(number.parse::<u32>().map_err(|_|"Invalid attachment reference.")?,generation.parse::<u16>().map_err(|_|"Invalid attachment reference.")?);
+    let doc=load_for(req)?;let stream=doc.get_object(object_id).and_then(Object::as_stream).map_err(|_|"Embedded file data is unavailable.")?;
+    let bytes=if stream.dict.get(b"Filter").is_ok(){stream.decompressed_content().map_err(|e|format!("Unable to decode the attachment: {e}"))?}else{stream.content.clone()};
+    fs::write(path,bytes).map_err(|e|format!("Cannot save the attachment: {e}"))?;Ok(path.to_owned())
+}
 pub fn rgb(hex:&str)->(f32,f32,f32){
     let h=hex.trim_start_matches('#');
     let r=u8::from_str_radix(h.get(0..2).unwrap_or("44"),16).unwrap_or(68) as f32/255.;
@@ -77,7 +165,7 @@ pub fn append_overlays(doc:&mut Document,req:&SaveRequest)->Result<(),String>{
 }
 
 pub fn serialize(req:&SaveRequest)->Result<Vec<u8>,String>{
-    let mut doc=load_for(req)?;append_overlays(&mut doc,req)?;
+    let mut doc=load_for(req)?;append_overlays(&mut doc,req)?;if let Some(bookmarks)=&req.bookmarks{write_bookmarks(&mut doc,bookmarks)?;}
     doc.prune_objects();doc.renumber_objects();doc.compress();
     let mut out=Vec::new();doc.save_to(&mut out).map_err(|e|format!("Unable to write PDF: {e}"))?;Ok(out)
 }
@@ -94,23 +182,24 @@ pub fn rotate_pages(req:&SaveRequest,clockwise:bool)->Result<Vec<u8>,String>{
     let mut out=Vec::new();doc.save_to(&mut out).map_err(|e|e.to_string())?;Ok(out)
 }
 pub fn reorder_pages(req:&SaveRequest,from:u32,to:u32)->Result<Vec<u8>,String>{
-    let mut doc=load_for(req)?;let pages=doc.get_pages();let Some((_,id))=pages.iter().find(|(n,_)|**n==from)else{return Err("That page no longer exists.".into())};let id=*id;
+    let mut doc=load_for(req)?;let pages=doc.get_pages();let mut ordered:Vec<_>=pages.values().copied().collect();
+    if from==0||to==0||from as usize>ordered.len()||to as usize>ordered.len(){return Err("That page no longer exists.".into());}
+    let moved=ordered.remove(from as usize-1);ordered.insert(to as usize-1,moved);
     let pages_id=doc.catalog().map_err(|e|e.to_string())?.get(b"Pages").and_then(Object::as_reference).map_err(|e|e.to_string())?;
-    let pages_dict=doc.get_object_mut(pages_id).and_then(Object::as_dict_mut).map_err(|e|e.to_string())?;
-    let kids=pages_dict.get_mut(b"Kids").and_then(Object::as_array_mut).map_err(|e|e.to_string())?;
-    if let Some(pos)=kids.iter().position(|o|matches!(o,Object::Reference(r) if *r==id)){let item=kids.remove(pos);kids.insert((to.saturating_sub(1)as usize).min(kids.len()),item);}
-    let mut out=Vec::new();doc.renumber_objects();doc.save_to(&mut out).map_err(|e|e.to_string())?;Ok(out)
+    for id in pages.values(){let mut page=doc.get_object(*id).and_then(Object::as_dict).map_err(|e|e.to_string())?.clone();materialize_page_inheritance(&doc,*id,&mut page);page.set("Parent",pages_id);doc.objects.insert(*id,Object::Dictionary(page));}
+    let tree=doc.get_object_mut(pages_id).and_then(Object::as_dict_mut).map_err(|e|e.to_string())?;tree.set("Kids",ordered.iter().map(|id|Object::Reference(*id)).collect::<Vec<_>>());tree.set("Count",ordered.len()as i64);
+    doc.prune_objects();doc.renumber_objects();doc.compress();let mut out=Vec::new();doc.save_to(&mut out).map_err(|e|e.to_string())?;Ok(out)
 }
 pub fn extract_pages(req:&SaveRequest,numbers:&[u32])->Result<Vec<u8>,String>{
-    let doc=load_for(req)?;let pages=doc.get_pages();let ids:Vec<_>=numbers.iter().filter_map(|n|pages.get(n)).copied().collect();if ids.is_empty(){return Err("Choose at least one page.".into());}
-    let mut new=Document::with_version(doc.version.clone());let pages_id=new.new_object_id();let mut kids=Vec::new();let mut map=BTreeMap::new();
-    for id in ids{let (_,new_id)=copy_object(&doc,id,&mut new,&mut map)?;if let Ok(page)=new.get_object_mut(new_id).and_then(Object::as_dict_mut){page.set("Parent",pages_id);}kids.push(new_id);}
-    let pages_obj=new.add_object(dictionary!{"Type"=>"Pages","Kids"=>kids.iter().map(|id|Object::Reference(*id)).collect::<Vec<_>>(),"Count"=>kids.len()as i64});
-    // pages_id is already used by the page Parent pointers; make the reserved id hold Pages.
-    new.objects.insert(pages_id,dictionary!{"Type"=>"Pages","Kids"=>kids.iter().map(|id|Object::Reference(*id)).collect::<Vec<_>>(),"Count"=>kids.len()as i64}.into());
-    if pages_obj!=pages_id{new.objects.remove(&pages_obj);}
-    let root=new.add_object(dictionary!{"Type"=>"Catalog","Pages"=>pages_id});new.trailer.set("Root",root);
-    new.renumber_objects();let mut out=Vec::new();new.save_to(&mut out).map_err(|e|e.to_string())?;Ok(out)
+    let mut doc=load_for(req)?;let pages=doc.get_pages();let mut seen=HashSet::new();let selected:Vec<_>=numbers.iter().filter_map(|n|pages.get(n).map(|id|(*n,*id))).filter(|(_,id)|seen.insert(*id)).collect();
+    if selected.is_empty(){return Err("Choose at least one page.".into());}
+    let pages_id=doc.catalog().map_err(|e|e.to_string())?.get(b"Pages").and_then(Object::as_reference).map_err(|e|e.to_string())?;
+    let source_bookmarks=req.bookmarks.clone().unwrap_or_else(||read_bookmarks(&doc));
+    let new_numbers:HashMap<_,_>=selected.iter().enumerate().map(|(i,(old,_))|(*old,i as u32+1)).collect();
+    for id in pages.values(){let mut page=doc.get_object(*id).and_then(Object::as_dict).map_err(|e|e.to_string())?.clone();materialize_page_inheritance(&doc,*id,&mut page);page.set("Parent",pages_id);doc.objects.insert(*id,Object::Dictionary(page));}
+    let tree=doc.get_object_mut(pages_id).and_then(Object::as_dict_mut).map_err(|e|e.to_string())?;tree.set("Kids",selected.iter().map(|(_,id)|Object::Reference(*id)).collect::<Vec<_>>());tree.set("Count",selected.len()as i64);
+    let bookmarks=source_bookmarks.into_iter().filter_map(|mut b|{b.page=*new_numbers.get(&b.page)?;Some(b)}).collect::<Vec<_>>();write_bookmarks(&mut doc,&bookmarks)?;
+    doc.prune_objects();doc.renumber_objects();doc.compress();let mut out=Vec::new();doc.save_to(&mut out).map_err(|e|e.to_string())?;Ok(out)
 }
 fn copy_object(old:&Document,id:lopdf::ObjectId,new:&mut Document,map:&mut BTreeMap<lopdf::ObjectId,lopdf::ObjectId>)->Result<(lopdf::ObjectId,lopdf::ObjectId),String>{
     if let Some(n)=map.get(&id){return Ok((id,*n));}
@@ -125,6 +214,73 @@ fn rewrite_refs(old:&Document,obj:&mut Object,new:&mut Document,map:&mut BTreeMa
         Object::Stream(s)=>for(_,x)in s.dict.iter_mut(){rewrite_refs(old,x,new,map)?;},
         _=>{}
     }Ok(())
+}
+fn inherited_page_value(doc:&Document,page_id:lopdf::ObjectId,key:&[u8])->Option<Object>{
+    let mut id=page_id;let mut seen=HashSet::new();
+    loop{if !seen.insert(id){return None;}let dict=doc.get_object(id).ok()?.as_dict().ok()?;if let Ok(value)=dict.get(key){return Some(value.clone());}id=dict.get(b"Parent").ok()?.as_reference().ok()?;}
+}
+fn materialize_page_inheritance(doc:&Document,page_id:lopdf::ObjectId,page:&mut lopdf::Dictionary){
+    for key in [b"Resources".as_slice(),b"MediaBox",b"CropBox",b"Rotate"]{if page.get(key).is_err(){if let Some(value)=inherited_page_value(doc,page_id,key){page.set(key.to_vec(),value);}}}
+}
+pub fn insert_pages(req:&SaveRequest,paths:&[String],after_page:u32)->Result<(Vec<u8>,u32),String>{
+    if paths.is_empty(){return Err("Choose at least one PDF to insert.".into());}
+    let mut doc=load_for(req)?;let existing:Vec<_>=doc.get_pages().into_values().collect();
+    if after_page==0||after_page as usize>existing.len(){return Err("Choose a page in the current document.".into());}
+    let pages_id=doc.catalog().map_err(|e|e.to_string())?.get(b"Pages").and_then(Object::as_reference).map_err(|e|e.to_string())?;
+    let mut inserted=Vec::new();
+    for path in paths{
+        let source=Document::load(path).map_err(|e|format!("{path}: {e}"))?;let source_pages:Vec<_>=source.get_pages().into_values().collect();let mut map=BTreeMap::new();
+        for id in &source_pages{map.insert(*id,doc.new_object_id());}
+        for id in source_pages{
+            let target=map[&id];let mut page=source.get_object(id).and_then(Object::as_dict).map_err(|e|format!("Invalid page in {path}: {e}"))?.clone();
+            page.remove(b"Parent");materialize_page_inheritance(&source,id,&mut page);let mut object=Object::Dictionary(page);rewrite_refs(&source,&mut object,&mut doc,&mut map)?;
+            let Object::Dictionary(page)=&mut object else{return Err("Invalid inserted page.".into());};page.set("Parent",pages_id);doc.objects.insert(target,object);inserted.push(target);
+        }
+    }
+    if inserted.is_empty(){return Err("The selected PDFs contain no pages.".into());}
+    let mut ordered=Vec::with_capacity(existing.len()+inserted.len());ordered.extend(existing.iter().take(after_page as usize).copied());ordered.extend(inserted.iter().copied());ordered.extend(existing.iter().skip(after_page as usize).copied());
+    for id in &existing{let mut page=doc.get_object(*id).and_then(Object::as_dict).map_err(|e|e.to_string())?.clone();materialize_page_inheritance(&doc,*id,&mut page);page.set("Parent",pages_id);doc.objects.insert(*id,Object::Dictionary(page));}
+    for id in &inserted{if let Ok(page)=doc.get_object_mut(*id).and_then(Object::as_dict_mut){page.set("Parent",pages_id);}}
+    let tree=doc.get_object_mut(pages_id).and_then(Object::as_dict_mut).map_err(|e|e.to_string())?;tree.set("Kids",ordered.iter().map(|id|Object::Reference(*id)).collect::<Vec<_>>());tree.set("Count",ordered.len()as i64);
+    if let Some(bookmarks)=&req.bookmarks{let shifted=bookmarks.iter().cloned().map(|mut b|{if b.page>after_page{b.page+=inserted.len()as u32;}b}).collect::<Vec<_>>();write_bookmarks(&mut doc,&shifted)?;}
+    doc.prune_objects();doc.renumber_objects();doc.compress();let mut bytes=Vec::new();doc.save_to(&mut bytes).map_err(|e|e.to_string())?;Ok((bytes,inserted.len()as u32))
+}
+pub fn make_searchable(req:&SaveRequest,language:&str)->Result<(Vec<u8>,String),String>{
+    let language=match language{"English"=>"eng","French"=>"fra","German"=>"deu","Spanish"=>"spa","Arabic"=>"ara","Hindi"=>"hin","Japanese"=>"jpn",_=>return Err("Choose a supported OCR language.".into())};
+    let available=Command::new("tesseract").arg("--list-langs").output().map_err(|_|"Tesseract was not found on PATH. Install it and the selected language data, add the executable to PATH, then restart DocumentBench.".to_string())?;
+    if !available.status.success(){return Err("Tesseract could not list its installed language data.".into());}
+    let languages=String::from_utf8_lossy(&available.stdout);if !languages.lines().any(|line|line.trim()==language){return Err(format!("Tesseract language data '{language}' is not installed."));}
+    let bytes=bytes_for(req)?;let source=Document::load_mem(&bytes).map_err(|e|format!("PDF parsing failed: {e}"))?;let pages=source.get_pages();if pages.is_empty(){return Err("This PDF has no pages to recognize.".into());}
+    let temp=std::env::temp_dir().join(format!("documentbench-ocr-{}",uuid::Uuid::new_v4()));fs::create_dir(&temp).map_err(|e|format!("Cannot prepare OCR files: {e}"))?;
+    let result=(||{
+        let mut outputs=Vec::with_capacity(pages.len());
+        for (number,id) in &pages{
+            let png=B64.decode(crate::render::render_png(&bytes,*number,2400,false)?).map_err(|e|e.to_string())?;
+            let width=image::load_from_memory(&png).map_err(|e|format!("Rendered page {number} is invalid: {e}"))?.width();
+            let (page_width,page_height)=page_size(&source,*id);let rotation=inherited_page_value(&source,*id,b"Rotate").and_then(|o|o.as_i64().ok()).unwrap_or(0);
+            let displayed_width=if rotation.rem_euclid(180)==90{page_height}else{page_width};let dpi=((width as f32*72.)/displayed_width.max(1.)).round().clamp(150.,600.) as u32;
+            let image_path=temp.join(format!("page-{number}.png"));let output_base=temp.join(format!("page-{number}-ocr"));let output_pdf=output_base.with_extension("pdf");
+            fs::write(&image_path,png).map_err(|e|format!("Cannot save rendered page {number}: {e}"))?;
+            let output=Command::new("tesseract").arg(&image_path).arg(&output_base).arg("-l").arg(language).arg("--dpi").arg(dpi.to_string()).arg("pdf").output().map_err(|e|format!("Cannot start Tesseract: {e}"))?;
+            if !output.status.success(){return Err(format!("OCR failed on page {number}: {}",String::from_utf8_lossy(&output.stderr).trim()));}
+            if !output_pdf.is_file(){return Err(format!("Tesseract produced no searchable PDF for page {number}."));}
+            outputs.push(output_pdf);
+        }
+        let mut searchable=if outputs.len()==1{fs::read(&outputs[0]).map_err(|e|e.to_string())?}else{
+            let base=SaveRequest{id:req.id.clone(),source_path:Some(outputs[0].to_string_lossy().into_owned()),data:None,annotations:Vec::new(),fields:Vec::new(),rotation:0,bookmarks:None};
+            let paths=outputs[1..].iter().map(|path|path.to_string_lossy().into_owned()).collect::<Vec<_>>();insert_pages(&base,&paths,1)?.0
+        };
+        let mut output=Document::load_mem(&searchable).map_err(|e|format!("OCR PDF assembly failed: {e}"))?;
+        let source_pages=source.get_pages();let output_pages=output.get_pages();if source_pages.len()!=output_pages.len(){return Err("OCR changed the page count unexpectedly.".into());}
+        let mut map=BTreeMap::new();for((_,old),(_,new))in source_pages.iter().zip(output_pages.iter()){map.insert(*old,*new);}
+        for key in [b"Names".as_slice(),b"AF",b"Metadata",b"Lang",b"ViewerPreferences",b"PageMode",b"PageLayout",b"OpenAction",b"Dests",b"PageLabels"]{
+            if let Ok(value)=source.catalog().map_err(|e|e.to_string())?.get(key){let mut copied=value.clone();rewrite_refs(&source,&mut copied,&mut output,&mut map)?;output.catalog_mut().map_err(|e|e.to_string())?.set(key.to_vec(),copied);}
+        }
+        if let Ok(info)=source.trailer.get(b"Info"){let mut copied=info.clone();rewrite_refs(&source,&mut copied,&mut output,&mut map)?;output.trailer.set("Info",copied);}
+        if let Some(bookmarks)=&req.bookmarks{write_bookmarks(&mut output,bookmarks)?;}else if let Ok(outlines)=source.catalog().and_then(|catalog|catalog.get(b"Outlines")){let mut copied=outlines.clone();rewrite_refs(&source,&mut copied,&mut output,&mut map)?;output.catalog_mut().map_err(|e|e.to_string())?.set("Outlines",copied);}
+        output.prune_objects();output.renumber_objects();output.compress();searchable.clear();output.save_to(&mut searchable).map_err(|e|e.to_string())?;Ok(searchable)
+    })();
+    let _=fs::remove_dir_all(&temp);result.map(|pdf|(pdf,format!("Searchable copy created with Tesseract ({language}). Page visuals were rasterized during OCR.")))
 }
 pub fn merge(paths:&[String])->Result<Vec<u8>,String>{
     if paths.is_empty(){return Err("Choose at least two PDF documents.".into());}

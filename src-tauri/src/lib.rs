@@ -11,9 +11,17 @@ async fn open_document(path:String)->Result<DocumentInfo,String>{
         let doc=lopdf::Document::load_mem(&bytes).map_err(|e|format!("This PDF could not be opened: {e}"))?;
         let mut pages:Vec<_>=doc.get_pages().into_iter().collect();pages.sort_by_key(|p|p.0);
         let page_sizes=pages.iter().map(|(_,id)|{let(w,h)=pdf::page_size(&doc,*id);PageSize{width:w as f64,height:h as f64}}).collect();
-        let text=render::text(&bytes).unwrap_or_default();let bookmarks=Vec::new();let name=PathBuf::from(&path).file_name().map(|s|s.to_string_lossy().to_string()).unwrap_or_else(||"Document.pdf".into());
+        let text=render::text(&bytes).unwrap_or_default();let bookmarks=pdf::read_bookmarks(&doc);let name=PathBuf::from(&path).file_name().map(|s|s.to_string_lossy().to_string()).unwrap_or_else(||"Document.pdf".into());
         Ok(DocumentInfo{id:uuid::Uuid::new_v4().to_string(),name,path:Some(path),page_count:doc.get_pages().len()as u32,text,is_xfa:bytes.windows(4).any(|w|w==b"XFA "),encrypted:doc.is_encrypted(),file_size:bytes.len()as u64,page_sizes,bookmarks})
     }).await.map_err(|e|e.to_string())?
+}
+#[tauri::command]
+async fn list_attachments(request:SaveRequest)->Result<Vec<AttachmentInfo>,String>{
+    tauri::async_runtime::spawn_blocking(move||pdf::list_attachments(&request)).await.map_err(|e|e.to_string())?
+}
+#[tauri::command]
+async fn extract_attachment(request:SaveRequest,attachment_id:String,path:String)->Result<String,String>{
+    tauri::async_runtime::spawn_blocking(move||pdf::extract_attachment(&request,&attachment_id,&path)).await.map_err(|e|e.to_string())?
 }
 #[tauri::command]
 #[allow(non_snake_case)]
@@ -55,6 +63,10 @@ async fn page_operation(request:SaveRequest,operation:String,from:Option<u32>,to
 #[tauri::command]
 async fn combine_documents(paths:Vec<String>)->Result<String,String>{tauri::async_runtime::spawn_blocking(move||{let bytes=pdf::merge(&paths)?;Ok(B64.encode(bytes))}).await.map_err(|e|e.to_string())?}
 #[tauri::command]
+async fn insert_pages(request:SaveRequest,paths:Vec<String>,after_page:u32)->Result<InsertPagesResult,String>{
+    tauri::async_runtime::spawn_blocking(move||{let(bytes,inserted_pages)=pdf::insert_pages(&request,&paths,after_page)?;Ok(InsertPagesResult{data:B64.encode(bytes),inserted_pages})}).await.map_err(|e|e.to_string())?
+}
+#[tauri::command]
 async fn smart_extract(text:String,kind:String,target:Option<String>)->Result<serde_json::Value,String>{
     tauri::async_runtime::spawn_blocking(move||{match kind.as_str(){
         "table"|"form"=>{let rows=if kind=="table"{extract::table(&text)}else{text.lines().filter_map(|l|l.split_once(':').map(|(a,b)|vec![a.trim().into(),b.trim().into()])).collect::<Vec<Vec<String>>>()};let excel=extract::xlsx(&rows)?;Ok(serde_json::json!({"rows":rows,"data":B64.encode(excel),"message":format!("{} rows are ready to review.",rows.len())}))},
@@ -68,8 +80,8 @@ async fn smart_extract(text:String,kind:String,target:Option<String>)->Result<se
 #[tauri::command]
 async fn export_excel(path:String,rows:Vec<Vec<String>>)->Result<String,String>{tauri::async_runtime::spawn_blocking(move||{let bytes=extract::xlsx(&rows)?;fs::write(&path,bytes).map_err(|e|e.to_string())?;Ok(path)}).await.map_err(|e|e.to_string())?}
 #[tauri::command]
-async fn ocr_document(request:SaveRequest,language:String)->Result<String,String>{
-    tauri::async_runtime::spawn_blocking(move||{let _=request;Ok(format!("OCR ({language}) needs a language data installation. No text was replaced; configure Tesseract with the desired trained-data files before running a scanned-document OCR job."))}).await.map_err(|e|e.to_string())?
+async fn ocr_document(request:SaveRequest,language:String)->Result<OcrResult,String>{
+    tauri::async_runtime::spawn_blocking(move||{let(bytes,message)=pdf::make_searchable(&request,&language)?;Ok(OcrResult{data:B64.encode(bytes),message})}).await.map_err(|e|e.to_string())?
 }
 #[tauri::command]
 fn capture_window(app:tauri::AppHandle,path:String)->Result<(),String>{
@@ -86,7 +98,7 @@ fn capture_window(app:tauri::AppHandle,path:String)->Result<(),String>{
 #[cfg_attr(mobile,tauri::mobile_entry_point)]
 pub fn run(){
     tauri::Builder::default().plugin(tauri_plugin_dialog::init())
-        .invoke_handler(tauri::generate_handler![open_document,render_page,save_document,export_content,list_printers,print_document,autosave_document,recovery_documents,page_operation,combine_documents,smart_extract,export_excel,ocr_document,capture_window])
+        .invoke_handler(tauri::generate_handler![open_document,list_attachments,extract_attachment,render_page,save_document,export_content,list_printers,print_document,autosave_document,recovery_documents,page_operation,combine_documents,insert_pages,smart_extract,export_excel,ocr_document,capture_window])
         .setup(|app|{
             let capture=std::env::args().collect::<Vec<_>>().windows(2).find(|p|p[0]=="--screenshot").map(|p|p[1].clone());
             if let Some(path)=capture{
